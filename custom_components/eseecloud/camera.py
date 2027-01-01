@@ -490,6 +490,11 @@ class EseeCloudLiveCamera(Camera):
                 return None
             return self._bridge.url
 
+    async def async_will_remove_from_hass(self) -> None:
+        if self._bridge is not None:
+            await self.hass.async_add_executor_job(self._bridge.stop)
+            self._bridge = None
+
 
 # ---------------------------------------------------------------------------
 # Bridge: Python owns the TCP listener, ffmpeg writes MPEG-TS to stdout.
@@ -540,9 +545,13 @@ class _LiveTsBridge:
         # Human-readable tag used in log lines so HD vs SD bridges can be
         # told apart at a glance.
         self._quality_tag = f"{'HD' if stream_type == 0 else 'SD'} {channel + 1}"
+        # _closed: whole bridge; _stop: current video session only.
+        self._closed = threading.Event()
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._accept_thread: Optional[threading.Thread] = None
+        self._retry_at = 0.0
         self._proc = None
         self._port: Optional[int] = None
         self._listen_sock: Optional[socket.socket] = None
@@ -564,23 +573,22 @@ class _LiveTsBridge:
 
     @property
     def alive(self) -> bool:
-        return self._thread is not None and self._thread.is_alive() \
-                and not self._stop.is_set()
+        """True while a video session is running."""
+        return self._thread is not None and self._thread.is_alive()
 
     def listener_is_up(self) -> bool:
         """True iff our TCP listener socket is still accepting."""
-        return (self.alive
-                and self._listen_sock is not None
-                and self._ready.is_set())
+        return (not self._closed.is_set()
+                and self._accept_thread is not None
+                and self._accept_thread.is_alive())
 
-    def start(self, *, ready_timeout: float = 25.0) -> bool:
-        """Spawn the pipeline and return once the TCP listener is accepting
-        AND ffmpeg has produced the first MPEG-TS bytes."""
-        if self.alive and self._ready.is_set():
-            return True
+    def start(self) -> bool:
+        """Open the local listener only.
 
-        # Bind our listener socket upfront so .url is valid immediately and
-        # HA's first connect() never races with a port-not-yet-listening.
+        The recorder is contacted when a viewer actually connects, so Home
+        Assistant can ask for the URL (it does so at startup, for every
+        camera) without using any mobile data.
+        """
         self._listen_sock = socket.socket()
         self._listen_sock.setsockopt(socket.SOL_SOCKET,
                                        socket.SO_REUSEADDR, 1)
@@ -588,24 +596,15 @@ class _LiveTsBridge:
         self._port = self._listen_sock.getsockname()[1]
         self._listen_sock.listen(4)
         self._listen_sock.settimeout(1.0)
-        _LOGGER.info("live bridge [%s]: python listener on 127.0.0.1:%d",
-                      self._quality_tag, self._port)
-
-        self._stop.clear()
-        self._ready.clear()
-        self._thread = threading.Thread(
-            target=self._run, name=f"esee-live-{self.eseeid}", daemon=True,
+        self._accept_thread = threading.Thread(
+            target=self._accept_loop,
+            name=f"esee-ts-accept-{self._quality_tag}", daemon=True,
         )
-        self._thread.start()
-
-        if not self._ready.wait(timeout=ready_timeout):
-            _LOGGER.warning("live bridge [%s]: pipeline not ready in %.1fs",
-                             self._quality_tag, ready_timeout)
-            self.stop()
-            return False
+        self._accept_thread.start()
         return True
 
     def stop(self) -> None:
+        self._closed.set()
         self._stop.set()
         if self._proc is not None:
             try: self._proc.terminate()
@@ -613,11 +612,30 @@ class _LiveTsBridge:
         if self._listen_sock is not None:
             try: self._listen_sock.close()
             except Exception: pass
+        self._drop_clients()
+
+    def _drop_clients(self) -> None:
         with self._clients_lock:
-            for c in self._clients:
-                try: c.sock.close()
+            for cl in self._clients:
+                try: cl.sock.close()
                 except Exception: pass
             self._clients.clear()
+
+    def _run_session(self) -> None:
+        """One video session, from first viewer to last."""
+        try:
+            self._run()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("live bridge [%s] error: %s", self._quality_tag, err)
+        finally:
+            if not self._ready.is_set():
+                # Failed to start: do not hammer the recorder.
+                self._retry_at = time.monotonic() + 15.0
+            self._stop.set()
+            self._ready.clear()
+            self._drop_clients()
+            with self._buffer_lock:
+                self._buffer.clear()
 
     # ------------------------------------------------------------------
     # Main pipeline thread
@@ -763,18 +781,12 @@ class _LiveTsBridge:
             except Exception: pass
             return
 
-        # 6. Start stdout pump and accept thread BEFORE marking ready.
+        # 6. Start stdout pump BEFORE marking ready.
         pump_thread = threading.Thread(
             target=self._stdout_pump, args=(proc,),
             name=f"esee-ts-pump-{self.eseeid}", daemon=True,
         )
         pump_thread.start()
-
-        accept_thread = threading.Thread(
-            target=self._accept_loop,
-            name=f"esee-ts-accept-{self.eseeid}", daemon=True,
-        )
-        accept_thread.start()
 
         # 7. Wait until the stdout pump has filled the replay buffer with at
         # least one PAT/PMT packet pair so the first client that connects
@@ -815,13 +827,6 @@ class _LiveTsBridge:
         except Exception: pass
         try: stream.close()
         except Exception: pass
-        try: self._listen_sock.close()
-        except Exception: pass
-        with self._clients_lock:
-            for c in self._clients:
-                try: c.sock.close()
-                except Exception: pass
-            self._clients.clear()
         _LOGGER.info("live bridge [%s]: stopped", self._quality_tag)
 
     # ------------------------------------------------------------------
@@ -875,7 +880,7 @@ class _LiveTsBridge:
         srv = self._listen_sock
         if srv is None:
             return
-        while not self._stop.is_set():
+        while not self._closed.is_set():
             try:
                 client_sock, addr = srv.accept()
             except socket.timeout:
@@ -888,6 +893,21 @@ class _LiveTsBridge:
                 client_sock.settimeout(5.0)
             except Exception:
                 pass
+            if not self.alive:
+                if time.monotonic() < self._retry_at:
+                    try: client_sock.close()
+                    except Exception: pass
+                    continue
+                self._stop.clear()
+                self._ready.clear()
+                self._thread = threading.Thread(
+                    target=self._run_session,
+                    name=f"esee-live-{self._quality_tag}", daemon=True,
+                )
+                with self._clients_lock:
+                    self._clients.append(_BridgeClient(sock=client_sock, addr=addr))
+                self._thread.start()
+                continue
             # Send replay buffer first so HA gets instant data
             with self._buffer_lock:
                 replay = bytes(self._buffer)

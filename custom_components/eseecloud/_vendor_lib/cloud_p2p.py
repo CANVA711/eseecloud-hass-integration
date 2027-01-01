@@ -191,6 +191,42 @@ def _recv(ws: websocket.WebSocket, *, timeout: float = 5.0) -> Optional[bytes]:
     return data
 
 
+def _wait_cmd(ws: websocket.WebSocket, want: int, *, timeout: float,
+              resend: Optional[bytes] = None, resend_every: float = 4.0):
+    """Read messages until IoT command ``want`` arrives.
+
+    Recorders first send a bare acknowledgement (e.g. 0x2e for 0x2d) and only
+    then the real answer, so other commands are skipped (pings are answered).
+    Error messages list the commands received, never their contents.
+    """
+    deadline = time.monotonic() + timeout
+    next_send = time.monotonic() + resend_every
+    seen: list[str] = []
+    while time.monotonic() < deadline:
+        now = time.monotonic()
+        if resend is not None and now >= next_send:
+            ws.send_binary(resend)
+            next_send = now + resend_every
+        limit = min(deadline, next_send) if resend is not None else deadline
+        data = _recv(ws, timeout=max(0.2, limit - now))
+        if data is None:
+            continue
+        if not data:
+            raise RuntimeError(f"closed by server waiting 0x{want:02x}, seen={seen}")
+        msg = _parse_iot(data)
+        if msg is None:
+            seen.append("?")
+            continue
+        cmd, _flag, sid, err, payload, _ = msg
+        if cmd == want:
+            return msg
+        if cmd == IOT_PING:
+            ws.send_binary(_build_iot(IOT_PONG, sid, payload, tick=0))
+            continue
+        seen.append(f"0x{cmd:02x}/err={err}/len={len(payload)}")
+    raise RuntimeError(f"no 0x{want:02x} within {timeout:.0f}s, seen={seen[:8]}")
+
+
 # ---------------------------------------------------------------------------
 # P2PK layer
 # ---------------------------------------------------------------------------
@@ -275,20 +311,17 @@ def _resolve_media_address(sig_ip: str, sig_port: int, eseeid: str,
     payload = b"\x00" * 4 + cookie + uid.ljust(14, b"\x00") + b"\x00" * 18
     assert len(payload) == 40
     trailer = b"\x01\x00\x00\x00\x01\x00\x00\x00"
-    ws.send_binary(_build_iot(
+    register = _build_iot(
         0x2D, sess.sid, payload, errcode=-1, extra=trailer, tick=sess.tick,
-    ))
-    reply = ws.recv()
-    if isinstance(reply, str):
-        reply = reply.encode()
-    r = _parse_iot(reply)
-    if not r:
+    )
+    try:
+        ws.send_binary(register)
+        _, _, _, err, p, _ = _wait_cmd(ws, 0x10, timeout=15.0, resend=register)
+        if err != 0 or len(p) < 62:
+            raise RuntimeError(f"signaling refused: err={err} len={len(p)}")
+    except Exception:
         ws.close()
-        raise RuntimeError(f"invalid signaling reply {reply[:48].hex()}")
-    cmd, flag, rsid, err, p, _ = r
-    if cmd != 0x10 or err != 0 or len(p) < 62:
-        ws.close()
-        raise RuntimeError(f"bad signaling reply cmd=0x{cmd:02x} err={err} len={len(p)}")
+        raise
     media_ip = socket.inet_ntoa(p[40:44][::-1])
     media_port = struct.unpack("<H", p[60:62])[0]
     return media_ip, media_port, ws
@@ -298,19 +331,18 @@ def _open_media_session(media_ip: str, media_port: int, sess: _Session,
                          *, amconv: int) -> websocket.WebSocket:
     """Open the media WS and do the cmd 0x24/0x25 then 0x14/0x15 dance."""
     ws = _open_kp2p_ws(media_ip, media_port, key=amconv)
-    # OPEN
-    ws.send_binary(_build_iot(0x24, sess.sid, b"", errcode=-1, tick=sess.tick))
-    reply = ws.recv()
-    if isinstance(reply, str):
-        reply = reply.encode()
-    _parse_iot(reply)
-    # ANSWER
-    ans = struct.pack("<I", sess.sid) + b"\x10\x00\x00\x00"
-    ws.send_binary(_build_iot(0x14, sess.sid, ans, tick=0))
-    reply = ws.recv()
-    if isinstance(reply, str):
-        reply = reply.encode()
-    _parse_iot(reply)
+    try:
+        # OPEN
+        opening = _build_iot(0x24, sess.sid, b"", errcode=-1, tick=sess.tick)
+        ws.send_binary(opening)
+        _wait_cmd(ws, 0x25, timeout=12.0, resend=opening, resend_every=2.5)
+        # ANSWER
+        ans = struct.pack("<I", sess.sid) + b"\x10\x00\x00\x00"
+        ws.send_binary(_build_iot(0x14, sess.sid, ans, tick=0))
+        _wait_cmd(ws, 0x15, timeout=8.0)
+    except Exception:
+        ws.close()
+        raise
     return ws
 
 
@@ -583,6 +615,14 @@ class CloudLiveStream:
                     yield out
 
     def _reply_to_ping(self, ws, sess: _Session, data: bytes) -> None:
+        # Report a refused login (141) or a refused stream (31).
+        at = data.find(_P2PK_MAGIC)
+        if at >= 0 and len(data) >= at + 24:
+            _, _, _, api, result, _ = struct.unpack_from("<4sIIIiI", data, at)
+            if api in (31, 141) and result != 0:
+                _LOG.warning("recorder refused %s: result=%d (channel %s)",
+                             "login" if api == 141 else "stream", result,
+                             self._opened_channel)
         parsed = _parse_iot(data)
         if parsed is None:
             return

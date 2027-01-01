@@ -1,0 +1,17 @@
+{
+  "domain": "eseecloud",
+  "name": "EseeCloud",
+  "version": "2.5.4",
+  "config_flow": true,
+  "documentation": "https://github.com/yourusername/eseecloud-ha",
+  "codeowners": ["@yourusername"],
+  "requirements": [
+    "requests>=2.31",
+    "websocket-client>=1.7",
+    "paho-mqtt>=2.0",
+    "cryptography>=41",
+    "oss2>=2.18"
+  ],
+  "iot_class": "cloud_polling",
+  "integration_type": "hub"
+}

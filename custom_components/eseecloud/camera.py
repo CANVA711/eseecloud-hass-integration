@@ -43,6 +43,15 @@ from ._vendor_lib.cloud_p2p import CloudLiveStream
 
 _LOGGER = logging.getLogger(__name__)
 
+# Number of recorder channels to expose.
+NB_CHANNELS = 10
+# Seconds a still image is kept before asking the recorder for a new one.
+SNAPSHOT_TTL = 300
+# Seconds without any viewer before the live stream is closed.
+IDLE_STOP_S = 30
+# At most this many still images are fetched at the same time.
+_SNAPSHOT_SLOTS = threading.Semaphore(2)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -58,27 +67,23 @@ async def async_setup_entry(
         EseeCloudSnapshotCamera(coordinator, client, entry),
     ]
     if device is not None:
-        # Two live entities per device: HD (stream_type=0, main / high-res)
-        # and SD (stream_type=1, sub / low-res).  This matches the two
-        # qualities exposed by the vendor EseeCloud app.  Each has its own
-        # bridge so HD and SD can be opened simultaneously by different
-        # dashboards without interference.
-        for st, label, suffix in (
-            (0, "Live HD", "live_hd"),
-            (1, "Live SD", "live_sd"),
-        ):
-            entities.append(
-                EseeCloudLiveCamera(
-                    device, entry,
-                    stream_type=st,
-                    quality_label=label,
-                    unique_suffix=suffix,
+        # One SD and one HD entity per recorder channel.  HD is created but
+        # disabled by default (heavy on a 4G link).
+        for ch in range(NB_CHANNELS):
+            for st, label, suffix in (
+                (1, "Live SD", "live_sd"),
+                (0, "Live HD", "live_hd"),
+            ):
+                entities.append(
+                    EseeCloudLiveCamera(
+                        device, entry,
+                        stream_type=st,
+                        quality_label=f"{label} {ch + 1}",
+                        # channel 0 keeps the original unique_id
+                        unique_suffix=suffix if ch == 0 else f"{suffix}_ch{ch}",
+                        channel=ch,
+                    )
                 )
-            )
-        # Camera showing the first keyframe of the most recent
-        # motion-triggered recording from the SD card, with an attribute
-        # pointing to the downloaded MP4 for playback.
-        entities.append(EseeCloudLastClipCamera(coordinator, device, entry))
     async_add_entities(entities)
 
 
@@ -353,6 +358,7 @@ class EseeCloudLiveCamera(Camera):
         stream_type: int = 0,
         quality_label: str = "Live",
         unique_suffix: str = "live",
+        channel: int = 0,
     ) -> None:
         Camera.__init__(self)
         self._device = device
@@ -361,14 +367,16 @@ class EseeCloudLiveCamera(Camera):
         self._device_password = device.device_password
         self._device_name = entry.data.get(CONF_DEVICE_NAME, self._eseeid)
         self._stream_type = stream_type
+        self._channel = channel
         self._attr_name = quality_label
+        self._attr_entity_registry_enabled_default = stream_type == 1
         self._attr_unique_id = f"{self._eseeid}_{unique_suffix}"
 
         self._bridge: Optional[_LiveTsBridge] = None
         self._bridge_lock = asyncio.Lock()
         self._snapshot_lock = asyncio.Lock()
         self._cached_snapshot: Optional[bytes] = None
-        self._cached_snapshot_at: float = 0.0
+        self._cached_snapshot_at: Optional[float] = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -383,27 +391,32 @@ class EseeCloudLiveCamera(Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        # Cache snapshots for 10 seconds to avoid hammering the P2P relay.
-        now = time.monotonic()
-        if self._cached_snapshot is not None and now - self._cached_snapshot_at < 10:
-            return self._cached_snapshot
+        # Keep the image (or the failure) for SNAPSHOT_TTL seconds so that an
+        # open dashboard does not eat the recorder's 4G data plan.
+        def _fresh() -> bool:
+            return (self._cached_snapshot_at is not None
+                    and time.monotonic() - self._cached_snapshot_at < SNAPSHOT_TTL)
 
+        if _fresh():
+            return self._cached_snapshot
         async with self._snapshot_lock:
-            # Re-check inside the lock in case another request filled it.
-            if self._cached_snapshot is not None and \
-                    time.monotonic() - self._cached_snapshot_at < 10:
+            if _fresh():
                 return self._cached_snapshot
             try:
                 img = await self.hass.async_add_executor_job(self._fetch_snapshot)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Live snapshot failed: %s", err)
-                return None
+                img = None
             if img:
                 self._cached_snapshot = img
-                self._cached_snapshot_at = time.monotonic()
-            return img
+            self._cached_snapshot_at = time.monotonic()
+            return self._cached_snapshot
 
     def _fetch_snapshot(self) -> bytes | None:
+        with _SNAPSHOT_SLOTS:
+            return self._fetch_snapshot_now()
+
+    def _fetch_snapshot_now(self) -> bytes | None:
         """Blocking: open a short-lived P2P stream, grab the first I-frame
         and transcode to JPEG via ffmpeg."""
         bitstream = bytearray()
@@ -414,7 +427,8 @@ class EseeCloudLiveCamera(Camera):
                 serial_id=self._serial_id,
                 device_password=self._device_password,
             ) as stream:
-                stream.open(channel=0, stream_type=self._stream_type)
+                stream.open(channel=self._channel,
+                            stream_type=self._stream_type)
                 got_key = False
                 for frame in stream.frames(max_frames=20, idle_timeout=8.0):
                     if frame.codec not in ("H264", "H265"):
@@ -467,6 +481,7 @@ class EseeCloudLiveCamera(Camera):
                 serial_id=self._serial_id,
                 device_password=self._device_password,
                 stream_type=self._stream_type,
+                channel=self._channel,
             )
             ok = await self.hass.async_add_executor_job(self._bridge.start)
             if not ok:
@@ -514,15 +529,17 @@ class _LiveTsBridge:
 
     def __init__(self, hass: HomeAssistant, *, eseeid: str,
                  serial_id: str, device_password: str,
-                 stream_type: int = 0) -> None:
+                 stream_type: int = 0, channel: int = 0) -> None:
         self.hass = hass
+        self.channel = channel
+        self._codec = "H265"
         self.eseeid = eseeid
         self.serial_id = serial_id
         self.device_password = device_password
         self.stream_type = stream_type
         # Human-readable tag used in log lines so HD vs SD bridges can be
         # told apart at a glance.
-        self._quality_tag = "HD" if stream_type == 0 else "SD"
+        self._quality_tag = f"{'HD' if stream_type == 0 else 'SD'} {channel + 1}"
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -630,6 +647,7 @@ class _LiveTsBridge:
                     if not got_key.is_set():
                         if frame.frame_type != 1:
                             continue
+                        self._codec = frame.codec
                         with prebuf_lock:
                             prebuf.extend(frame.data)
                         got_key.set()
@@ -660,10 +678,13 @@ class _LiveTsBridge:
                 eseeid=self.eseeid, serial_id=self.serial_id,
                 device_password=self.device_password,
             )
-            stream.open(channel=0, stream_type=self.stream_type)
+            stream.open(channel=self.channel, stream_type=self.stream_type)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("live bridge [%s] open failed: %s",
                              self._quality_tag, err)
+            self._stop.set()
+            try: stream.close()
+            except Exception: pass
             return
 
         feeder = threading.Thread(target=_feed_loop,
@@ -694,7 +715,8 @@ class _LiveTsBridge:
                 "-flags", "low_delay",
                 "-use_wallclock_as_timestamps", "1",
                 "-r", "14",
-                "-f", "hevc", "-i", "pipe:0",
+                "-f", "hevc" if self._codec == "H265" else "h264",
+                "-i", "pipe:0",
                 "-c:v", "copy", "-an",
                 "-flush_packets", "1",
                 "-f", "mpegts",
@@ -735,6 +757,10 @@ class _LiveTsBridge:
         except (BrokenPipeError, OSError) as err:
             _LOGGER.warning("live bridge [%s]: failed to prime ffmpeg: %s", self._quality_tag, err)
             self._stop.set()
+            try: proc.terminate()
+            except Exception: pass
+            try: stream.close()
+            except Exception: pass
             return
 
         # 6. Start stdout pump and accept thread BEFORE marking ready.
@@ -767,8 +793,19 @@ class _LiveTsBridge:
                       self._quality_tag, self._port,
                       self._buffer and len(self._buffer) or 0)
 
-        # 8. Wait for feeder or stop
-        feeder.join()
+        # 8. Wait for feeder or stop, and close everything once nobody has
+        # been watching for IDLE_STOP_S seconds.
+        last_viewer = time.monotonic()
+        while feeder.is_alive() and not self._stop.is_set():
+            feeder.join(timeout=1.0)
+            with self._clients_lock:
+                watched = bool(self._clients)
+            if watched:
+                last_viewer = time.monotonic()
+            elif time.monotonic() - last_viewer > IDLE_STOP_S:
+                _LOGGER.info("live bridge [%s]: no viewer, closing",
+                             self._quality_tag)
+                break
         _LOGGER.info("live bridge [%s]: feeder done (proc.poll=%s)", self._quality_tag, proc.poll())
 
         self._stop.set()
@@ -778,6 +815,13 @@ class _LiveTsBridge:
         except Exception: pass
         try: stream.close()
         except Exception: pass
+        try: self._listen_sock.close()
+        except Exception: pass
+        with self._clients_lock:
+            for c in self._clients:
+                try: c.sock.close()
+                except Exception: pass
+            self._clients.clear()
         _LOGGER.info("live bridge [%s]: stopped", self._quality_tag)
 
     # ------------------------------------------------------------------

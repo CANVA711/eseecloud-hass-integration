@@ -17,6 +17,10 @@ from .const import BUS_EVENT, DEFAULT_HISTORY_DAYS, DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 
+class _EnoughHistory(Exception):
+    """Stops the initial history scan."""
+
+
 @dataclass
 class CoordinatorData:
     """Snapshot of what the coordinator currently holds.
@@ -63,6 +67,8 @@ class EseeAlarmCoordinator(DataUpdateCoordinator[CoordinatorData]):
         # with old events.
         self._seen: set[str] = set()
         self._bootstrap_done = False
+        # Latest alarm with a picture, per recorder channel.
+        self.last_by_channel: dict[int, AlarmEvent] = {}
 
     async def _async_update_data(self) -> CoordinatorData:
         try:
@@ -71,6 +77,8 @@ class EseeAlarmCoordinator(DataUpdateCoordinator[CoordinatorData]):
             )
         except Exception as err:  # noqa: BLE001
             raise UpdateFailed(f"EseeCloud alarm fetch failed: {err}") from err
+
+        self._remember(events)
 
         new_keys: set[str] = set()
         for ev in events:
@@ -104,9 +112,40 @@ class EseeAlarmCoordinator(DataUpdateCoordinator[CoordinatorData]):
     ) -> tuple[list[AlarmEvent], dict[str, Any]]:
         # Single-page fetch is enough for polling: we only care about the
         # most recent ~20 events.  History_days keeps the time window small.
+        if not self._bootstrap_done:
+            self._scan_history()
         return self.client.alert_page(
             self.eseeid, days=self._history_days, page_size=20
         )
+
+    def _remember(self, events: list[AlarmEvent]) -> None:
+        for ev in events:
+            if not ev.has_cloud_snapshot:
+                continue
+            old = self.last_by_channel.get(ev.channel)
+            if old is None or ev.dev_time > old.dev_time:
+                self.last_by_channel[ev.channel] = ev
+
+    def _scan_history(self, max_pages: int = 15) -> None:
+        """First run: look a little further back so that quiet channels also
+        get a picture.  Best effort, never fatal."""
+        pages = 0
+
+        def _on_page(page: list[AlarmEvent]) -> None:
+            nonlocal pages
+            pages += 1
+            self._remember(page)
+            if pages >= max_pages:
+                raise _EnoughHistory
+
+        try:
+            self.client.alert_history(
+                self.eseeid, days=self._history_days, on_page=_on_page
+            )
+        except _EnoughHistory:
+            pass
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("history scan stopped: %s", type(err).__name__)
 
     @callback
     def _fire_bus(self, event: AlarmEvent) -> None:

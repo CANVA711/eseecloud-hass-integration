@@ -55,21 +55,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if device is None:
         _LOGGER.warning("eseeid %s not found in cloud account", eseeid)
 
-    # Probe device capabilities (PTZ etc.) so we only create entities the
-    # hardware actually supports.  Best-effort: if the probe fails the
-    # integration still loads with PTZ disabled.
+    # No live connection to the recorder: it would only time out (and delay
+    # startup) on models that do not answer on the kp2p relay.
     capabilities: dict = {"ptz": False}
-    if device is not None:
-        try:
-            capabilities = await hass.async_add_executor_job(
-                _probe_capabilities, device,
-            )
-            _LOGGER.info(
-                "eseecloud %s capabilities: ptz=%s model=%s",
-                eseeid, capabilities.get("ptz"), capabilities.get("model"),
-            )
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("capability probe failed: %s", err)
 
     coordinator = EseeAlarmCoordinator(
         hass,
@@ -106,25 +94,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not hass.data.get(DOMAIN):
             await async_unregister_services(hass)
     return unloaded
-
-
-def _probe_capabilities(device) -> dict:
-    """Blocking: open a short P2P session and ask the device for its
-    capabilities.  Runs in the executor; never raises."""
-    from ._vendor_lib.cloud_p2p import CloudP2PControl
-    try:
-        with CloudP2PControl(
-            eseeid=str(device.eseeid),
-            serial_id=device.serial_id,
-            device_password=device.device_password,
-        ) as c:
-            caps = c.probe_capabilities(timeout=6.0)
-            # Trim the raw SOUP blob — too noisy for hass.data
-            caps.pop("raw", None)
-            return caps
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("capability probe raised: %s", err)
-        return {"ptz": False}
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
